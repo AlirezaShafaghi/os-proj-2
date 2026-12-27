@@ -143,26 +143,132 @@ void queue_destroy(Queue *q){
 int engine_init(Engine *e,Clock clock,void *arg){
 /* STUDENT_BEGIN engine_init */
     /* TODO: implement engine_init. See lab.h and README.md. */
-    (void)e; (void)clock; (void)arg; return -1;
+    if (e == NULL) {
+        return -1;
+    }
+    memset(e, 0, sizeof(*e));
+    e->clock = (clock != NULL) ? clock : monotonic_ns;
+    e->clock_arg = arg;
+    e->audit = NULL;
+
+    for (int i = 0; i < MAX_SERVERS; i++) {
+        if (pthread_mutex_init(&e->lock[i], NULL) != 0) {
+            for (int j = 0; j < i; j++) {
+                pthread_mutex_destroy(&e->lock[j]);
+            }m
+            return -1;
+        }
+    }
+    return 0;
 /* STUDENT_END engine_init */
 }
 /* Caller holds the corresponding server lock. */
-static int rule_update(Rule *r,unsigned k,int64_t t){
+static int rule_update(Rule *r, unsigned k, int64_t t) {
 /* STUDENT_BEGIN rule_update */
-    /* TODO: implement rule_update. See lab.h and README.md. */
-    (void)r; (void)k; (void)t; return 0;
+    if (r == NULL || k == 0 || k > 5) {
+        return 0;
+    }
+
+    const int64_t window_ns = 10LL * NS;
+    const int64_t cooldown_ns = 60LL * NS;
+
+    /* Keep only timestamps strictly inside (t - 10s, t]. */
+    unsigned kept = 0;
+    for (unsigned i = 0; i < r->count && i < 5; i++) {
+        int64_t ts = r->recent[i];
+        if (ts > t - window_ns && ts <= t) {
+            r->recent[kept++] = ts;
+        }
+    }
+
+    /* Append current timestamp; if over k, drop oldest to retain last k. */
+    if (kept < k) {
+        r->recent[kept++] = t;
+    } else {
+        if (k > 1) {
+            memmove(r->recent, r->recent + 1, (k - 1) * sizeof(int64_t));
+        }
+        r->recent[k - 1] = t;
+    }
+    r->count = kept;
+
+    if (r->count < k) {
+        return 0;
+    }
+
+    if (!r->has_alert || (t - r->last_alert >= cooldown_ns)) {
+        r->has_alert = 1;
+        r->last_alert = t;
+        r->alerts++;
+        return 1;
+    }
+
+    r->suppressed++;
+    return 0;
 /* STUDENT_END rule_update */
 }
 void engine_process(Engine *e,const Record *r){
 /* STUDENT_BEGIN engine_process */
     /* TODO: implement engine_process. See lab.h and README.md. */
-    (void)e; (void)r; (void)rule_update;
+    if (e == NULL || r == NULL) {
+        return;
+    }
+    int idx = r ->server - 1;
+    if (idx < 0 || idx >= MAX_SERVERS) {
+        return;
+    }
+
+    int fired_rules[2] = {0, 0};
+    int64_t t = 0;
+    Audit *audit = NULL;
+
+    pthread_mutex_lock(&e->lock[idx]);
+    Clock clk = (e->clock != NULL) ? e->clock : monotonic_ns;
+    t = clk(e->clock_arg);
+    audit = e->audit;
+
+    Stats *st = &e->server[idx];
+    st->total++;
+
+    if (strcmp(r->severity, "ERROR") == 0) {
+        st->errors++;
+        fired_rules[0] = rule_update(&st->rules[0], 5, t);
+    } else if (strcmp(r->severity, "WARN") == 0) {
+        st->warns++;
+        if (strcmp(r->service, "auth") == 0 && strcmp(r->message, "Login failed") == 0) {
+            fired_rules[1] = rule_update(&st->rules[1], 3, t);
+        }
+    }
+    pthread_mutex_unlock(&e->lock[idx]);
+
+    for (int rule_id = 0; rule_id < 2; rule_id++) {
+        if (!fired_rules[rule_id]) {
+            continue;
+        }
+        Alert ev = {
+            .server = r->server,
+            .rule = rule_id,
+            .time_ns = t
+        };
+        if (audit != NULL) {
+            (void)audit_send(audit, &ev);
+        } else {
+            const char *rule_name = (rule_id == 0) ? "ERROR" : "LOGIN";
+            printf("ALERT server=%d rule=%s time_ns=%lld\n",
+                   ev.server, rule_name, (long long)ev.time_ns);
+        }
+    }
 /* STUDENT_END engine_process */
 }
 void engine_destroy(Engine *e){
 /* STUDENT_BEGIN engine_destroy */
     /* TODO: implement engine_destroy. See lab.h and README.md. */
-    (void)e;
+    if (e == NULL) {
+        return;
+    }
+    for (int i = 0; i < MAX_SERVERS; i++) {
+        pthread_mutex_destroy(&e->lock[i]);
+    }
 /* STUDENT_END engine_destroy */
 }
 /* Fixed-size events are small enough for an atomic blocking pipe write.
